@@ -1,3 +1,4 @@
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
@@ -32,23 +33,27 @@ pub fn save_workbook_generated<P: AsRef<Path>>(path: P, wb: &Workbook) -> RpyxlR
 }
 
 fn save_staged(path: &Path, wb: &Workbook, generated: bool) -> RpyxlResult<()> {
-    // Write into a temporary file in the destination's directory first so that
-    // an atomic persist/rename can be performed without intermediate buffer copies.
+    // Write into a buffered temporary file in the destination's directory first so that
+    // an atomic persist/rename can be performed without small unbuffered syscalls.
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut staged = tempfile::NamedTempFile::new_in(parent)
         .or_else(|_| tempfile::NamedTempFile::new())
         .map_err(write_error)?;
-    if generated {
-        write_workbook_generated(&mut staged, wb)?;
-    } else {
-        write_workbook(&mut staged, wb)?;
+    {
+        let mut buf_writer = BufWriter::with_capacity(128 * 1024, &mut staged);
+        if generated {
+            write_workbook_generated(&mut buf_writer, wb)?;
+        } else {
+            write_workbook(&mut buf_writer, wb)?;
+        }
+        buf_writer.flush().map_err(write_error)?;
     }
-    staged.flush().map_err(write_error)?;
 
     if let Err(persist_err) = staged.persist(path) {
         let mut file = persist_err.file;
         file.seek(SeekFrom::Start(0)).map_err(write_error)?;
-        let mut destination = BufWriter::new(File::create(path).map_err(write_error)?);
+        let mut destination =
+            BufWriter::with_capacity(128 * 1024, File::create(path).map_err(write_error)?);
         std::io::copy(&mut file, &mut destination).map_err(write_error)?;
         destination.flush().map_err(write_error)?;
     }
@@ -149,26 +154,14 @@ fn write_workbook_with_styles<W: Write + Seek>(
     zip.write_all(styles.to_xml().as_bytes())
         .map_err(|e| RpyxlError::IoError(format!("Write error: {}", e)))?;
 
-    // 6. Worksheets (parallel serialization via Rayon if multi-sheet)
+    // 6. Worksheets (streamed chunk-by-chunk directly into ZipWriter to cut peak RAM)
     let sheet_names = wb.sheetnames();
     let sheets: Vec<&Worksheet> = sheet_names
         .iter()
         .filter_map(|name| wb.get_sheet(name))
         .collect();
 
-    let sheet_xmls: Vec<RpyxlResult<String>> = if sheets.len() > 1 {
-        sheets
-            .par_iter()
-            .map(|ws| generate_worksheet_xml(ws, styles, wb.date_1904))
-            .collect()
-    } else {
-        sheets
-            .iter()
-            .map(|ws| generate_worksheet_xml(ws, styles, wb.date_1904))
-            .collect()
-    };
-
-    for (i, res) in sheet_xmls.into_iter().enumerate() {
+    for (i, ws) in sheets.iter().enumerate() {
         let sheet_idx = i + 1;
         let mut itoa_buf = itoa::Buffer::new();
         let mut sheet_path = String::with_capacity(32);
@@ -178,9 +171,7 @@ fn write_workbook_with_styles<W: Write + Seek>(
 
         zip.start_file(&sheet_path, options)
             .map_err(|e| RpyxlError::IoError(format!("Zip error: {}", e)))?;
-        let sheet_xml = res?;
-        zip.write_all(sheet_xml.as_bytes())
-            .map_err(|e| RpyxlError::IoError(format!("Write error: {}", e)))?;
+        write_worksheet_xml_to(&mut zip, ws, styles, wb.date_1904)?;
     }
 
     zip.finish()
@@ -2687,9 +2678,9 @@ struct StyleTables {
     protections: ComponentTable,
     rich: Vec<RichComponents>,
     // Pointer lookup avoids hashing shared XML strings for every cell.
-    rich_pointers: HashMap<usize, usize>,
+    rich_pointers: FxHashMap<usize, usize>,
     xfs: Vec<(usize, usize)>,
-    xf_ids: HashMap<(usize, usize), usize>,
+    xf_ids: FxHashMap<(usize, usize), usize>,
 }
 
 #[inline(always)]
@@ -2722,7 +2713,7 @@ impl StyleTables {
             alignments: ComponentTable::default(),
             protections: ComponentTable::default(),
             rich: vec![RichComponents::default()],
-            rich_pointers: HashMap::new(),
+            rich_pointers: FxHashMap::default(),
         };
         tables
             .fonts
@@ -3044,6 +3035,160 @@ fn write_sheet_views(ws: &Worksheet, s: &mut String) -> RpyxlResult<()> {
     Ok(())
 }
 
+fn write_worksheet_xml_to<W: Write>(
+    out: &mut W,
+    ws: &Worksheet,
+    styles: &StyleTables,
+    date_1904: bool,
+) -> RpyxlResult<()> {
+    let min_r = ws.min_row();
+    let max_r = ws.max_row();
+    let min_c = ws.min_column();
+    let max_c = ws.max_column();
+
+    let mut header = String::with_capacity(512);
+    header.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n  <dimension ref=\"");
+    write_coordinate(min_r, min_c, &mut header)?;
+    header.push(':');
+    write_coordinate(max_r, max_c, &mut header)?;
+    header.push_str("\"/>\n");
+    write_sheet_views(ws, &mut header)?;
+    header.push_str("  <sheetData>\n");
+    out.write_all(header.as_bytes())
+        .map_err(|e| RpyxlError::IoError(format!("Write error: {}", e)))?;
+
+    let cell_count = ws.cell_count();
+    let num_threads = rayon::current_num_threads();
+    let total_rows = if max_r >= min_r { max_r - min_r + 1 } else { 0 };
+
+    if cell_count >= 8_000 && num_threads > 1 && total_rows >= 50 {
+        let num_chunks = (num_threads * 2)
+            .min((total_rows / 100).max(1) as usize)
+            .min(64);
+        let chunk_size = total_rows.div_ceil(num_chunks as u32);
+
+        let mut chunks = Vec::with_capacity(num_chunks);
+        for i in 0..num_chunks {
+            let r_start = min_r + i as u32 * chunk_size;
+            let r_end = (r_start + chunk_size - 1).min(max_r);
+            if r_start <= max_r {
+                chunks.push((r_start, r_end));
+            }
+        }
+
+        let chunk_xmls: Vec<String> = chunks
+            .into_par_iter()
+            .map(|(r_start, r_end)| {
+                let mut chunk_s = String::with_capacity((chunk_size as usize * 10).min(50000) * 45);
+                let mut itoa_buf = itoa::Buffer::new();
+                let mut current_row = 0;
+                let mut last_rich_ptr = usize::MAX;
+                let mut last_eff_fmt: Option<&str> = None;
+                let mut last_xf_idx: Option<usize> = None;
+                let mut last_style = 0usize;
+
+                for (&(r, c), cell) in ws.cells().range((r_start, 1)..=(r_end, u32::MAX)) {
+                    if r != current_row {
+                        if current_row != 0 {
+                            chunk_s.push_str("</row>\n");
+                        }
+                        current_row = r;
+                        chunk_s.push_str("    <row r=\"");
+                        chunk_s.push_str(itoa_buf.format(r));
+                        chunk_s.push_str("\">");
+                    }
+                    let rich_ptr = cell
+                        .rich_style
+                        .as_ref()
+                        .map_or(0, |style| Arc::as_ptr(style) as usize);
+                    let num_fmt = cell.number_format.as_deref();
+                    let eff_fmt = effective_number_format(&cell.value, num_fmt);
+                    let xf_idx = cell.source_xf_index();
+                    let style = if styles.native.is_none() && rich_ptr == 0 && eff_fmt == "General"
+                    {
+                        0
+                    } else if rich_ptr == last_rich_ptr
+                        && Some(eff_fmt) == last_eff_fmt
+                        && xf_idx == last_xf_idx
+                    {
+                        last_style
+                    } else {
+                        let st = styles.cell_style(cell);
+                        last_style = st;
+                        last_rich_ptr = rich_ptr;
+                        last_eff_fmt = Some(eff_fmt);
+                        last_xf_idx = xf_idx;
+                        st
+                    };
+                    write_workbook_cell(r, c, cell, &mut chunk_s, style, date_1904);
+                }
+                if current_row != 0 {
+                    chunk_s.push_str("</row>\n");
+                }
+                chunk_s
+            })
+            .collect();
+
+        for chunk_xml in chunk_xmls {
+            out.write_all(chunk_xml.as_bytes())
+                .map_err(|e| RpyxlError::IoError(format!("Write error: {}", e)))?;
+        }
+    } else {
+        let mut s = String::with_capacity(cell_count * 45);
+        let mut itoa_buf = itoa::Buffer::new();
+        let mut current_row = 0;
+        let mut last_rich_ptr = usize::MAX;
+        let mut last_eff_fmt: Option<&str> = None;
+        let mut last_xf_idx: Option<usize> = None;
+        let mut last_style = 0usize;
+
+        for (&(r, c), cell) in ws.cells() {
+            if r != current_row {
+                if current_row != 0 {
+                    s.push_str("</row>\n");
+                }
+                current_row = r;
+                s.push_str("    <row r=\"");
+                s.push_str(itoa_buf.format(r));
+                s.push_str("\">");
+            }
+            let rich_ptr = cell
+                .rich_style
+                .as_ref()
+                .map_or(0, |style| Arc::as_ptr(style) as usize);
+            let num_fmt = cell.number_format.as_deref();
+            let eff_fmt = effective_number_format(&cell.value, num_fmt);
+            let xf_idx = cell.source_xf_index();
+            let style = if styles.native.is_none() && rich_ptr == 0 && eff_fmt == "General" {
+                0
+            } else if rich_ptr == last_rich_ptr
+                && Some(eff_fmt) == last_eff_fmt
+                && xf_idx == last_xf_idx
+            {
+                last_style
+            } else {
+                let st = styles.cell_style(cell);
+                last_style = st;
+                last_rich_ptr = rich_ptr;
+                last_eff_fmt = Some(eff_fmt);
+                last_xf_idx = xf_idx;
+                st
+            };
+            write_workbook_cell(r, c, cell, &mut s, style, date_1904);
+        }
+        if current_row != 0 {
+            s.push_str("</row>\n");
+        }
+        out.write_all(s.as_bytes())
+            .map_err(|e| RpyxlError::IoError(format!("Write error: {}", e)))?;
+    }
+
+    out.write_all(b"  </sheetData>\n</worksheet>")
+        .map_err(|e| RpyxlError::IoError(format!("Write error: {}", e)))?;
+    Ok(())
+}
+
+#[allow(dead_code)]
 fn generate_worksheet_xml(
     ws: &Worksheet,
     styles: &StyleTables,
@@ -3243,6 +3388,21 @@ fn write_cell_styled(
 
 #[inline]
 fn needs_space_preserve(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let first = bytes[0];
+    let last = bytes[bytes.len() - 1];
+    if first <= 0x20 && matches!(first, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        return true;
+    }
+    if last <= 0x20 && matches!(last, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        return true;
+    }
+    if first < 0x80 && last < 0x80 {
+        return false;
+    }
     s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace)
 }
 
@@ -3367,12 +3527,34 @@ fn write_cell_styled_explicit(
     }
 }
 
+const XML_ESCAPE_LUT: [bool; 256] = {
+    let mut t = [false; 256];
+    t[b'&' as usize] = true;
+    t[b'<' as usize] = true;
+    t[b'>' as usize] = true;
+    t[b'"' as usize] = true;
+    t[b'\'' as usize] = true;
+    t[b'\r' as usize] = true;
+    t
+};
+
 #[inline]
 fn write_xml_escaped(s: &str, out: &mut String) {
     let bytes = s.as_bytes();
-    let mut last_idx = 0;
+    // Fast SIMD pre-check for the three most common XML metacharacters;
+    // falls through to LUT check for quotes and CR only when needed.
+    if memchr::memchr3(b'&', b'<', b'>', bytes).is_none()
+        && memchr::memchr3(b'"', b'\'', b'\r', bytes).is_none()
+    {
+        out.push_str(s);
+        return;
+    }
 
+    let mut last_idx = 0;
     for (idx, &b) in bytes.iter().enumerate() {
+        if !XML_ESCAPE_LUT[b as usize] {
+            continue;
+        }
         let esc = match b {
             b'&' => "&amp;",
             b'<' => "&lt;",
@@ -3380,23 +3562,19 @@ fn write_xml_escaped(s: &str, out: &mut String) {
             b'"' => "&quot;",
             b'\'' => "&apos;",
             b'\r' => "&#13;",
-            _ => continue,
+            _ => unreachable!(),
         };
         if idx > last_idx {
-            if let Ok(sub) = std::str::from_utf8(&bytes[last_idx..idx]) {
-                out.push_str(sub);
-            }
+            // SAFETY: last_idx and idx lie on ASCII byte boundaries, so slice is valid UTF-8.
+            out.push_str(unsafe { std::str::from_utf8_unchecked(&bytes[last_idx..idx]) });
         }
         out.push_str(esc);
         last_idx = idx + 1;
     }
 
-    if last_idx == 0 {
-        out.push_str(s);
-    } else if last_idx < bytes.len() {
-        if let Ok(sub) = std::str::from_utf8(&bytes[last_idx..]) {
-            out.push_str(sub);
-        }
+    if last_idx < bytes.len() {
+        // SAFETY: last_idx lies immediately after an ASCII byte boundary.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&bytes[last_idx..]) });
     }
 }
 

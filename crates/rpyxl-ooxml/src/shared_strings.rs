@@ -38,10 +38,11 @@ impl SharedStringsTable {
     }
 
     pub fn from_reader<R: Read>(reader: R) -> RpyxlResult<Self> {
-        let mut xml_reader = Reader::from_reader(std::io::BufReader::new(reader));
+        let mut xml_reader =
+            Reader::from_reader(std::io::BufReader::with_capacity(64 * 1024, reader));
         xml_reader.config_mut().trim_text(false);
 
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(4096);
         let mut strings = Vec::new();
 
         let mut in_si = false;
@@ -51,6 +52,17 @@ impl SharedStringsTable {
         loop {
             match xml_reader.read_event_into(&mut buf) {
                 Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
+                    b"sst" => {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.local_name().as_ref() == b"uniqueCount" {
+                                if let Ok(s) = std::str::from_utf8(&attr.value) {
+                                    if let Ok(n) = s.parse::<usize>() {
+                                        strings.reserve(n.min(1_000_000));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     b"si" => {
                         in_si = true;
                         current_string.clear();
@@ -78,7 +90,7 @@ impl SharedStringsTable {
                                 "Shared strings table exceeds 10,000,000 entries limit".to_string(),
                             ));
                         }
-                        strings.push(current_string.clone());
+                        strings.push(std::mem::take(&mut current_string));
                     }
                     _ => {}
                 },

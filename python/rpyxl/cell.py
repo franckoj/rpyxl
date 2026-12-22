@@ -11,7 +11,16 @@ _LETTERS = tuple([""] + [chr(64 + i) for i in range(1, 27)])
 
 
 class Cell:
-    __slots__ = ("_native", "parent", "_metadata", "_row", "_column", "_coordinate")
+    __slots__ = (
+        "_native",
+        "parent",
+        "_metadata",
+        "_row",
+        "_column",
+        "_coordinate",
+        "_native_style_combo",
+        "_native_style_id",
+    )
 
     def __init__(self, parent, native, row=None, column=None, coordinate=None):
         self.parent = parent
@@ -20,6 +29,8 @@ class Cell:
         self._row = row
         self._column = column
         self._coordinate = coordinate
+        self._native_style_combo = None
+        self._native_style_id = -2
 
     def __getattr__(self, name):
         return getattr(self._native, name)
@@ -157,6 +168,15 @@ class Cell:
             return self.number_format != "General" or any(
                 workbook._native_style_reader.get(self, name) != default()
                 for name, default in STYLE_DEFAULTS.items()
+            )
+        writer = workbook._native_style_writer
+        if writer is not None and writer.active and self._metadata is None:
+            from ._compat import STYLE_DEFAULTS
+
+            combo = writer.get_combo(self)
+            return self.number_format != "General" or any(
+                val is not None and val != default()
+                for val, default in zip(combo, STYLE_DEFAULTS.values())
             )
         metadata = self.parent._metadata.cells.get(self.coordinate)
         if metadata is not None:

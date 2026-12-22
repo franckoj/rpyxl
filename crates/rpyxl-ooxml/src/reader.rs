@@ -662,8 +662,37 @@ impl WorksheetFraming {
         event: &Event<'_>,
         decoder: quick_xml::encoding::Decoder,
     ) -> RpyxlResult<()> {
-        let mut destination =
-            (self.phase != 2 && self.dimension_depth.is_none()).then_some(self.phase);
+        // Fast path: inside <sheetData>, we do not capture XML framing bytes.
+        // Only maintain depth, exit on </sheetData>, and preserve safety flags.
+        if self.phase == 2 {
+            match event {
+                Event::Start(_) => self.depth += 1,
+                Event::Empty(_) => {}
+                Event::End(e) => {
+                    if self.depth == 0 {
+                        self.safe = false;
+                    } else {
+                        if self.depth == 2 && e.local_name().as_ref() == b"sheetData" {
+                            self.phase = 3;
+                        }
+                        self.depth -= 1;
+                        if self.depth == 0 {
+                            self.closed_root = true;
+                        }
+                    }
+                }
+                Event::DocType(_) => self.safe = false,
+                Event::CData(e) => self.safe &= decoder.decode(e.as_ref()).is_ok(),
+                Event::Comment(e) => {
+                    self.safe &= decoder.decode(e.as_ref()).is_ok()
+                        && !e.as_ref().windows(2).any(|pair| pair == b"--")
+                        && !e.as_ref().ends_with(b"-");
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        let mut destination = self.dimension_depth.is_none().then_some(self.phase);
         match event {
             Event::Decl(decl) => {
                 self.safe &= !self.seen_root
@@ -860,11 +889,12 @@ pub fn parse_worksheet_into<R: Read>(
     styles: &Styles,
     data_only: bool,
 ) -> RpyxlResult<()> {
-    let mut xml_reader = NsReader::from_reader(BufReader::new(reader));
+    let mut xml_reader = NsReader::from_reader(BufReader::with_capacity(64 * 1024, reader));
     xml_reader.config_mut().trim_text(false);
 
-    let mut buf = Vec::new();
-    let mut ancestors = Vec::new();
+    let mut buf = Vec::with_capacity(4096);
+    let mut ancestors = Vec::with_capacity(8);
+    let mut sheet_data_depth: Option<usize> = None;
     let mut legacy_namespace = false;
     let mut current_cell_coord: Option<(u32, u32)> = None;
     let mut current_type = CellTypeTag::NumberOrEmpty;
@@ -893,27 +923,17 @@ pub fn parse_worksheet_into<R: Read>(
         };
         let decoder = xml_reader.decoder();
         framing.observe(&event, decoder)?;
+        let in_sheet_data = sheet_data_depth.is_some();
         match event {
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let empty = matches!(event, Event::Empty(_));
                 let element =
                     WorksheetElement::at_path(e.local_name().as_ref(), spreadsheet, &ancestors);
-                if ancestors.contains(&WorksheetElement::SheetData) {
+                if in_sheet_data {
                     ws.unsupported_cell_content |= matches!(
                         element,
                         WorksheetElement::Other | WorksheetElement::InlineRun
                     );
-                    for attr in e.attributes() {
-                        let supported = attr.is_ok_and(|attr| match element {
-                            WorksheetElement::Cell => {
-                                matches!(attr.key.as_ref(), b"r" | b"s" | b"t")
-                            }
-                            WorksheetElement::InlineText => attr.key.as_ref() == b"xml:space",
-                            WorksheetElement::Row => true,
-                            _ => false,
-                        });
-                        ws.unsupported_cell_content |= !supported;
-                    }
                 }
                 match element {
                     WorksheetElement::Cell => {
@@ -923,38 +943,48 @@ pub fn parse_worksheet_into<R: Read>(
                         current_style_explicit = false;
                         formula_text.clear();
                         val_text.clear();
-                        for attr in e.attributes().flatten() {
-                            match attr.key.as_ref() {
-                                b"r" => {
-                                    current_cell_coord =
-                                        coordinate_bytes_to_tuple(attr.value.as_ref());
-                                    if current_cell_coord.is_none() {
-                                        if let Ok(v) = attr.decode_and_unescape_value(decoder) {
-                                            current_cell_coord =
-                                                coordinate_bytes_to_tuple(v.as_bytes());
+                        for attr in e.attributes() {
+                            match attr {
+                                Ok(attr) => match attr.key.as_ref() {
+                                    b"r" => {
+                                        current_cell_coord =
+                                            coordinate_bytes_to_tuple(attr.value.as_ref());
+                                        if current_cell_coord.is_none() {
+                                            if let Ok(v) = attr.decode_and_unescape_value(decoder) {
+                                                current_cell_coord =
+                                                    coordinate_bytes_to_tuple(v.as_bytes());
+                                            }
                                         }
                                     }
-                                }
-                                b"t" => {
-                                    current_type = CellTypeTag::from_bytes(attr.value.as_ref());
-                                    if current_type == CellTypeTag::NumberOrEmpty
-                                        && attr.value.contains(&b'&')
-                                    {
-                                        if let Ok(v) = attr.decode_and_unescape_value(decoder) {
-                                            current_type = CellTypeTag::from_bytes(v.as_bytes());
+                                    b"t" => {
+                                        current_type = CellTypeTag::from_bytes(attr.value.as_ref());
+                                        if current_type == CellTypeTag::NumberOrEmpty
+                                            && attr.value.contains(&b'&')
+                                        {
+                                            if let Ok(v) = attr.decode_and_unescape_value(decoder) {
+                                                current_type =
+                                                    CellTypeTag::from_bytes(v.as_bytes());
+                                            }
                                         }
                                     }
-                                }
-                                b"s" => {
-                                    current_style_explicit = true;
-                                    current_style = parse_style_index(attr.value.as_ref());
-                                    if current_style == 0 && attr.value.contains(&b'&') {
-                                        if let Ok(v) = attr.decode_and_unescape_value(decoder) {
-                                            current_style = parse_style_index(v.as_bytes());
+                                    b"s" => {
+                                        current_style_explicit = true;
+                                        current_style = parse_style_index(attr.value.as_ref());
+                                        if current_style == 0 && attr.value.contains(&b'&') {
+                                            if let Ok(v) = attr.decode_and_unescape_value(decoder) {
+                                                current_style = parse_style_index(v.as_bytes());
+                                            }
                                         }
                                     }
+                                    _ if in_sheet_data => {
+                                        ws.unsupported_cell_content = true;
+                                    }
+                                    _ => {}
+                                },
+                                Err(_) if in_sheet_data => {
+                                    ws.unsupported_cell_content = true;
                                 }
-                                _ => {}
+                                Err(_) => {}
                             }
                         }
                         if empty {
@@ -980,9 +1010,22 @@ pub fn parse_worksheet_into<R: Read>(
                             }
                         }
                     }
+                    WorksheetElement::Row => {}
+                    _ if in_sheet_data => {
+                        for attr in e.attributes() {
+                            let supported = attr.is_ok_and(|attr| {
+                                element == WorksheetElement::InlineText
+                                    && attr.key.as_ref() == b"xml:space"
+                            });
+                            ws.unsupported_cell_content |= !supported;
+                        }
+                    }
                     _ => {}
                 }
                 if !empty {
+                    if element == WorksheetElement::SheetData {
+                        sheet_data_depth = Some(ancestors.len());
+                    }
                     ancestors.push(element);
                 }
             }
@@ -993,31 +1036,33 @@ pub fn parse_worksheet_into<R: Read>(
                 Some(WorksheetElement::Formula) => {
                     formula_text.push_str(&decode_xml_text(e, decoder)?);
                 }
-                _ if ancestors.contains(&WorksheetElement::SheetData) => {
+                _ if in_sheet_data => {
                     ws.unsupported_cell_content |= !decode_xml_text(e, decoder)?.trim().is_empty();
                 }
                 _ => {}
             },
             Event::End(_) => {
-                if ancestors.pop() == Some(WorksheetElement::Cell) {
-                    if let Some((row, col)) = current_cell_coord.take() {
-                        let cell_value = resolve_cell_value(
-                            current_type,
-                            current_style,
-                            &val_text,
-                            &formula_text,
-                            shared_strings,
-                            styles,
-                            data_only,
-                        );
-                        let cell = ws.set_cell_value(row, col, cell_value)?;
-                        attach_cell_style(cell, styles, current_style, current_style_explicit);
+                if let Some(popped) = ancestors.pop() {
+                    if popped == WorksheetElement::Cell {
+                        if let Some((row, col)) = current_cell_coord.take() {
+                            let cell_value = resolve_cell_value(
+                                current_type,
+                                current_style,
+                                &val_text,
+                                &formula_text,
+                                shared_strings,
+                                styles,
+                                data_only,
+                            );
+                            let cell = ws.set_cell_value(row, col, cell_value)?;
+                            attach_cell_style(cell, styles, current_style, current_style_explicit);
+                        }
+                    } else if sheet_data_depth == Some(ancestors.len()) {
+                        sheet_data_depth = None;
                     }
                 }
             }
-            Event::Comment(_) | Event::PI(_) | Event::CData(_)
-                if ancestors.contains(&WorksheetElement::SheetData) =>
-            {
+            Event::Comment(_) | Event::PI(_) | Event::CData(_) if in_sheet_data => {
                 ws.unsupported_cell_content = true;
             }
             Event::Eof => break,
@@ -1043,7 +1088,7 @@ pub fn parse_worksheet_streaming<R: Read>(
     max_col: Option<u32>,
     data_only: bool,
 ) -> RpyxlResult<Vec<Vec<(u32, u32, CellValue)>>> {
-    let mut xml_reader = Reader::from_reader(BufReader::new(reader));
+    let mut xml_reader = Reader::from_reader(BufReader::with_capacity(64 * 1024, reader));
     xml_reader.config_mut().trim_text(false);
 
     let mut buf = Vec::new();
@@ -1240,7 +1285,7 @@ fn resolve_cell_value(
         CellTypeTag::NumberOrEmpty => {
             if val_text.is_empty() {
                 CellValue::Empty
-            } else if styles.is_date_format(style_idx) && !styles.is_duration_format(style_idx) {
+            } else if styles.is_non_duration_date(style_idx) {
                 if let Ok(serial) = val_text.parse::<f64>() {
                     if let Some(date_str) = styles.date_string_for_style(serial, style_idx) {
                         CellValue::DateTime(date_str)
@@ -1290,6 +1335,8 @@ pub struct StreamingRowReader<R: Read> {
     max_col: u32,
     data_only: bool,
     buf: Vec<u8>,
+    formula_text: String,
+    val_text: String,
     done: bool,
 }
 
@@ -1305,7 +1352,7 @@ impl<R: Read> StreamingRowReader<R> {
         max_col: u32,
         data_only: bool,
     ) -> Self {
-        let mut xml_reader = Reader::from_reader(BufReader::new(reader));
+        let mut xml_reader = Reader::from_reader(BufReader::with_capacity(64 * 1024, reader));
         xml_reader.config_mut().trim_text(false);
         Self {
             xml_reader,
@@ -1316,7 +1363,9 @@ impl<R: Read> StreamingRowReader<R> {
             min_col,
             max_col,
             data_only,
-            buf: Vec::new(),
+            buf: Vec::with_capacity(4096),
+            formula_text: String::with_capacity(64),
+            val_text: String::with_capacity(128),
             done: false,
         }
     }
@@ -1337,8 +1386,8 @@ impl<R: Read> StreamingRowReader<R> {
         let mut in_f = false;
         let mut in_is_t = false;
 
-        let mut formula_text = String::new();
-        let mut val_text = String::new();
+        self.formula_text.clear();
+        self.val_text.clear();
         let mut inside_row = false;
 
         loop {
@@ -1365,8 +1414,8 @@ impl<R: Read> StreamingRowReader<R> {
                         current_cell_coord = None;
                         current_type = CellTypeTag::NumberOrEmpty;
                         current_style = 0;
-                        formula_text.clear();
-                        val_text.clear();
+                        self.formula_text.clear();
+                        self.val_text.clear();
 
                         for attr in e.attributes().flatten() {
                             let k = attr.key.local_name();
@@ -1411,13 +1460,13 @@ impl<R: Read> StreamingRowReader<R> {
                 Ok(Event::Text(ref e)) if inside_row => {
                     if in_v {
                         let txt = decode_xml_text(e, self.xml_reader.decoder())?;
-                        val_text.push_str(&txt);
+                        self.val_text.push_str(&txt);
                     } else if in_f {
                         let txt = decode_xml_text(e, self.xml_reader.decoder())?;
-                        formula_text.push_str(&txt);
+                        self.formula_text.push_str(&txt);
                     } else if in_is_t {
                         let txt = decode_xml_text(e, self.xml_reader.decoder())?;
-                        val_text.push_str(&txt);
+                        self.val_text.push_str(&txt);
                     }
                 }
                 Ok(Event::End(ref e)) => match e.local_name().as_ref() {
@@ -1433,8 +1482,8 @@ impl<R: Read> StreamingRowReader<R> {
                                 let cell_value = resolve_cell_value(
                                     current_type,
                                     current_style,
-                                    &val_text,
-                                    &formula_text,
+                                    &self.val_text,
+                                    &self.formula_text,
                                     &self.shared_strings,
                                     &self.styles,
                                     self.data_only,
@@ -1616,14 +1665,22 @@ pub fn read_single_cell<R: Read>(
     Ok(CellValue::Empty)
 }
 
+#[inline]
 fn parse_numeric_or_string(txt: &str) -> CellValue {
-    if let Ok(i) = txt.parse::<i64>() {
-        CellValue::Int(i)
-    } else if let Ok(f) = txt.parse::<f64>() {
-        CellValue::Float(f)
-    } else {
-        CellValue::String(txt.to_string())
+    let bytes = txt.as_bytes();
+    if bytes.is_empty() {
+        return CellValue::Empty;
     }
+    if bytes.iter().any(|&b| b == b'.' || b == b'e' || b == b'E') {
+        if let Ok(f) = fast_float2::parse::<f64, _>(bytes) {
+            return CellValue::Float(f);
+        }
+    } else if let Ok(i) = txt.parse::<i64>() {
+        return CellValue::Int(i);
+    } else if let Ok(f) = fast_float2::parse::<f64, _>(bytes) {
+        return CellValue::Float(f);
+    }
+    CellValue::String(txt.to_string())
 }
 
 #[cfg(test)]

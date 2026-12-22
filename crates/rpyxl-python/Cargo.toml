@@ -15,6 +15,8 @@ rpyxl-ooxml = { path = "../rpyxl-ooxml" }
 pyo3 = { version = "0.22", features = ["extension-module", "abi3-py39"] }
 parking_lot = "0.12"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+rustc-hash = "2"
 
 
 

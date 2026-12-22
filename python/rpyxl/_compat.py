@@ -40,7 +40,12 @@ def metadata_property(name):
     return property(get, set)
 
 
+_STYLE_FIELD_INDEX = {"font": 0, "fill": 1, "border": 2, "alignment": 3, "protection": 4}
+
+
 def cell_metadata_property(name):
+    _idx = _STYLE_FIELD_INDEX.get(name, -1)
+
     def get(self):
         workbook = self.parent.parent
         reader = workbook._native_style_reader
@@ -50,6 +55,23 @@ def cell_metadata_property(name):
                 lambda assigned: reader.set(self, name, assigned),
                 self.parent._check_writable,
             )
+        writer = workbook._native_style_writer
+        if writer is not None and writer.active and self._metadata is None and _idx >= 0:
+
+            def get_native():
+                val = writer.get_combo(self)[_idx]
+                if val is None and name in STYLE_DEFAULTS:
+                    if name not in workbook._style_defaults:
+                        workbook._style_defaults[name] = workbook._style_pool.assign(
+                            STYLE_DEFAULTS[name]()
+                        )
+                    return workbook._style_defaults[name]
+                return val
+
+            def set_native(assigned):
+                writer.set_component_idx(self, _idx, assigned)
+
+            return workbook._style_pool.view(get_native, set_native, self.parent._check_writable)
         metadata = getattr(self, "_metadata", None)
         if metadata is None:
             cells = self.parent._cells
@@ -82,10 +104,15 @@ def cell_metadata_property(name):
     def set(self, value):
         self.parent._check_writable()
         workbook = self.parent.parent
-        pool = workbook._style_pool
         if workbook._native_style_reader is not None:
+            pool = workbook._style_pool
             workbook._native_style_reader.set(self, name, pool.assign(value))
             return
+        writer = workbook._native_style_writer
+        if writer is not None and writer.active and self._metadata is None and _idx >= 0:
+            if writer.set_component_idx(self, _idx, value):
+                return
+        pool = workbook._style_pool
         metadata = getattr(self, "_metadata", None)
         if metadata is None:
             cells = self.parent._cells
