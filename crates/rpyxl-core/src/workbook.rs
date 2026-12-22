@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 use crate::cell::RichStyle;
@@ -18,14 +18,16 @@ pub struct Workbook {
     pub package_template: Option<Arc<PackageTemplate>>,
     pub source_styles_xml: Option<String>,
     source_styles: Vec<Arc<RichStyle>>,
-    source_style_ids: HashMap<usize, usize>,
+    source_style_ids: FxHashMap<usize, usize>,
+    native_style_pool: Vec<Arc<RichStyle>>,
+    native_style_pool_ids: FxHashMap<Arc<RichStyle>, u32>,
     pub compression_level: Option<i32>,
     pub version: u64,
 }
 
 impl PartialEq for Workbook {
     fn eq(&self, other: &Self) -> bool {
-        // source_style_ids is a pointer-keyed lookup cache, not workbook content.
+        // source_style_ids and native_style_pool are lookup caches, not workbook content.
         self.sheets == other.sheets
             && self.active_index == other.active_index
             && self.data_only == other.data_only
@@ -56,7 +58,9 @@ impl Workbook {
             package_template: None,
             source_styles_xml: None,
             source_styles: Vec::new(),
-            source_style_ids: HashMap::new(),
+            source_style_ids: FxHashMap::default(),
+            native_style_pool: Vec::new(),
+            native_style_pool_ids: FxHashMap::default(),
             compression_level: None,
             version: 0,
         }
@@ -72,7 +76,9 @@ impl Workbook {
             package_template: None,
             source_styles_xml: None,
             source_styles: Vec::new(),
-            source_style_ids: HashMap::new(),
+            source_style_ids: FxHashMap::default(),
+            native_style_pool: Vec::new(),
+            native_style_pool_ids: FxHashMap::default(),
             compression_level: None,
             version: 0,
         }
@@ -105,6 +111,128 @@ impl Workbook {
         self.source_style_ids
             .get(&(Arc::as_ptr(style) as usize))
             .copied()
+    }
+
+    pub fn intern_native_style(&mut self, style: RichStyle) -> u32 {
+        let arc = Arc::new(style);
+        if let Some(&id) = self.native_style_pool_ids.get(&arc) {
+            return id;
+        }
+        let id = self.native_style_pool.len() as u32;
+        self.native_style_pool.push(Arc::clone(&arc));
+        self.native_style_pool_ids.insert(arc, id);
+        id
+    }
+
+    #[inline]
+    pub fn get_native_style(&self, id: u32) -> Option<Arc<RichStyle>> {
+        self.native_style_pool.get(id as usize).cloned()
+    }
+
+    pub fn native_style_id_of(&self, style: &Arc<RichStyle>) -> Option<u32> {
+        self.native_style_pool_ids.get(style).copied()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_rich_style_rect(
+        &mut self,
+        title: &str,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        font: Option<&str>,
+        fill: Option<&str>,
+        border: Option<&str>,
+        alignment: Option<&str>,
+        protection: Option<&str>,
+    ) -> RpyxlResult<()> {
+        if r1 < crate::coordinate::MIN_ROW || r2 > crate::coordinate::MAX_ROW || r1 > r2 {
+            return Err(RpyxlError::RowOutOfBounds(
+                if r1 < crate::coordinate::MIN_ROW {
+                    r1
+                } else {
+                    r2
+                },
+            ));
+        }
+        if c1 < crate::coordinate::MIN_COLUMN || c2 > crate::coordinate::MAX_COLUMN || c1 > c2 {
+            return Err(RpyxlError::ColumnOutOfBounds(
+                if c1 < crate::coordinate::MIN_COLUMN {
+                    c1
+                } else {
+                    c2
+                },
+            ));
+        }
+        let default_style = RichStyle {
+            font: font.map(str::to_owned),
+            fill: fill.map(str::to_owned),
+            border: border.map(str::to_owned),
+            alignment: alignment.map(str::to_owned),
+            protection: protection.map(str::to_owned),
+        };
+        let default_id = self.intern_native_style(default_style);
+        let default_arc = Arc::clone(&self.native_style_pool[default_id as usize]);
+
+        let sheet_idx = self
+            .sheets
+            .iter()
+            .position(|s| s.title == title)
+            .ok_or_else(|| RpyxlError::SheetNotFound(title.to_string()))?;
+
+        // Fast local memoization: old RichStyle Arc pointer -> merged RichStyle Arc
+        let mut last_ptr: usize = usize::MAX;
+        let mut last_merged: Arc<RichStyle> = Arc::clone(&default_arc);
+        let mut memo: FxHashMap<usize, Arc<RichStyle>> = FxHashMap::default();
+        let mut pool = std::mem::take(&mut self.native_style_pool);
+        let mut pool_ids = std::mem::take(&mut self.native_style_pool_ids);
+
+        let ws = &mut self.sheets[sheet_idx];
+        ws.apply_merged_style_rect(r1, c1, r2, c2, |existing| {
+            let Some(old_arc) = existing else {
+                return Arc::clone(&default_arc);
+            };
+            let ptr = Arc::as_ptr(old_arc) as usize;
+            if ptr == last_ptr {
+                return Arc::clone(&last_merged);
+            }
+            if let Some(hit) = memo.get(&ptr) {
+                last_ptr = ptr;
+                last_merged = Arc::clone(hit);
+                return Arc::clone(hit);
+            }
+            let merged = RichStyle {
+                font: font.map(str::to_owned).or_else(|| old_arc.font.clone()),
+                fill: fill.map(str::to_owned).or_else(|| old_arc.fill.clone()),
+                border: border.map(str::to_owned).or_else(|| old_arc.border.clone()),
+                alignment: alignment
+                    .map(str::to_owned)
+                    .or_else(|| old_arc.alignment.clone()),
+                protection: protection
+                    .map(str::to_owned)
+                    .or_else(|| old_arc.protection.clone()),
+            };
+            let arc = Arc::new(merged);
+            let id = if let Some(&id) = pool_ids.get(&arc) {
+                id
+            } else {
+                let id = pool.len() as u32;
+                pool.push(Arc::clone(&arc));
+                pool_ids.insert(arc, id);
+                id
+            };
+            let stored = Arc::clone(&pool[id as usize]);
+            memo.insert(ptr, Arc::clone(&stored));
+            last_ptr = ptr;
+            last_merged = Arc::clone(&stored);
+            stored
+        });
+
+        self.native_style_pool = pool;
+        self.native_style_pool_ids = pool_ids;
+        self.bump_version();
+        Ok(())
     }
 
     pub fn can_preserve_package(&self) -> bool {

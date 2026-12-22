@@ -8,5 +8,6 @@ license.workspace = true
 [dependencies]
 thiserror = "2.0"
 itoa = "1.0"
+rustc-hash = "2"
 
 [dev-dependencies]

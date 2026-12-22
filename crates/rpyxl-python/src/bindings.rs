@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{Cursor, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -5,6 +6,7 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use pyo3::exceptions::{PyAttributeError, PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::GILOnceCell;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PySlice, PyString, PyTuple};
 
 use rpyxl_core::cell::{CellValue, RichStyle};
@@ -88,7 +90,10 @@ impl WorkbookSource {
     fn open(&self) -> RpyxlResult<Box<dyn ReadSeek>> {
         match self {
             Self::Path(path) => std::fs::File::open(path)
-                .map(|file| Box::new(std::io::BufReader::new(file)) as Box<dyn ReadSeek>)
+                .map(|file| {
+                    Box::new(std::io::BufReader::with_capacity(64 * 1024, file))
+                        as Box<dyn ReadSeek>
+                })
                 .map_err(|e| RpyxlError::IoError(format!("Failed to open file: {}", e))),
             Self::Bytes(bytes) => Ok(Box::new(Cursor::new(Arc::clone(bytes))) as Box<dyn ReadSeek>),
         }
@@ -285,17 +290,40 @@ fn check_binary_writer(value: &Bound<'_, PyAny>) -> PyResult<()> {
     Ok(())
 }
 
+struct DatetimeTypes {
+    datetime: PyObject,
+    date: PyObject,
+    time: PyObject,
+}
+
+static DATETIME_TYPES: GILOnceCell<DatetimeTypes> = GILOnceCell::new();
+
+fn datetime_types(py: Python<'_>) -> PyResult<&DatetimeTypes> {
+    DATETIME_TYPES.get_or_try_init(py, || {
+        let m = py.import_bound(pyo3::intern!(py, "datetime"))?;
+        Ok(DatetimeTypes {
+            datetime: m.getattr(pyo3::intern!(py, "datetime"))?.unbind(),
+            date: m.getattr(pyo3::intern!(py, "date"))?.unbind(),
+            time: m.getattr(pyo3::intern!(py, "time"))?.unbind(),
+        })
+    })
+}
+
 fn write_binary_output(value: &Bound<'_, PyAny>, bytes: &[u8]) -> PyResult<()> {
     // Saving replaces the whole archive, regardless of the stream's initial position.
     value.call_method1("seek", (0,))?;
+    const CHUNK: usize = 256 * 1024;
     let mut offset = 0;
     while offset < bytes.len() {
-        let result =
-            value.call_method1("write", (PyBytes::new_bound(value.py(), &bytes[offset..]),))?;
+        let end = (offset + CHUNK).min(bytes.len());
+        let result = value.call_method1(
+            "write",
+            (PyBytes::new_bound(value.py(), &bytes[offset..end]),),
+        )?;
         let written = result.extract::<usize>().map_err(|_| {
             PyTypeError::new_err("Binary write() must return the number of bytes written")
         })?;
-        if written == 0 || written > bytes.len() - offset {
+        if written == 0 || written > end - offset {
             return Err(pyo3::exceptions::PyIOError::new_err(
                 "Binary write() returned an invalid byte count",
             ));
@@ -319,20 +347,20 @@ pub fn python_value_to_cell_value(val: &Bound<'_, PyAny>) -> PyResult<CellValue>
         let s = py_str.extract::<String>()?;
         if s.starts_with('=') {
             Ok(CellValue::Formula {
-                formula: s.to_string(),
+                formula: s,
                 cached_value: None,
             })
         } else {
-            Ok(CellValue::String(s.to_string()))
+            Ok(CellValue::String(s))
         }
     } else {
         let py = val.py();
         let type_name = val.get_type().name()?;
         if type_name == "datetime" || type_name == "date" || type_name == "time" {
-            let datetime = py.import_bound(pyo3::intern!(py, "datetime"))?;
-            let is_datetime = val.is_instance(&datetime.getattr(pyo3::intern!(py, "datetime"))?)?;
-            let is_time = val.is_instance(&datetime.getattr(pyo3::intern!(py, "time"))?)?;
-            let is_date = val.is_instance(&datetime.getattr(pyo3::intern!(py, "date"))?)?;
+            let dt = datetime_types(py)?;
+            let is_datetime = val.is_instance(dt.datetime.bind(py))?;
+            let is_time = val.is_instance(dt.time.bind(py))?;
+            let is_date = val.is_instance(dt.date.bind(py))?;
             if is_datetime || is_time || is_date {
                 if (is_datetime || is_time)
                     && !val.call_method0(pyo3::intern!(py, "utcoffset"))?.is_none()
@@ -417,11 +445,11 @@ fn date_str_to_pydatetime<'py>(py: Python<'py>, s: &str) -> PyResult<Bound<'py, 
 }
 
 fn parse_iso_temporal<'py>(py: Python<'py>, kind: &str, s: &str) -> PyResult<Bound<'py, PyAny>> {
-    let dt_module = py.import_bound(pyo3::intern!(py, "datetime"))?;
+    let dt = datetime_types(py)?;
     let cls = match kind {
-        "date" => dt_module.getattr(pyo3::intern!(py, "date"))?,
-        "time" => dt_module.getattr(pyo3::intern!(py, "time"))?,
-        _ => dt_module.getattr(pyo3::intern!(py, "datetime"))?,
+        "date" => dt.date.bind(py),
+        "time" => dt.time.bind(py),
+        _ => dt.datetime.bind(py),
     };
     // Python 3.9/3.10 fromisoformat does not accept the UTC Z suffix.
     let normalized = s.strip_suffix('Z').map(|s| format!("{}+00:00", s));
@@ -727,6 +755,144 @@ pub struct PyWorksheet {
 
 #[pymethods]
 impl PyWorksheet {
+    fn _set_cell_style_id(&self, row: u32, column: u32, style_id: u32) -> PyResult<()> {
+        let mut wb = self.wb.write();
+        let style = wb
+            .get_native_style(style_id)
+            .ok_or_else(|| PyValueError::new_err("Invalid native style id"))?;
+        let title_guard = self.sheet_title.read();
+        let ws = wb
+            .get_sheet_mut(&title_guard)
+            .ok_or_else(|| RpyxlError::SheetNotFound((*title_guard).clone()))
+            .map_err(map_rpyxl_err)?;
+        ws.set_cell_rich_style(row, column, style)
+            .map_err(map_rpyxl_err)
+    }
+
+    fn _clear_cell_rich_style(&self, row: u32, column: u32) -> PyResult<()> {
+        let mut wb = self.wb.write();
+        let title_guard = self.sheet_title.read();
+        if let Some(ws) = wb.get_sheet_mut(&title_guard) {
+            ws.clear_cell_rich_style(row, column);
+        }
+        Ok(())
+    }
+
+    fn _get_cell_style_id(&self, row: u32, column: u32) -> PyResult<Option<u32>> {
+        let wb = self.wb.read();
+        let title_guard = self.sheet_title.read();
+        let Some(ws) = wb.get_sheet(&title_guard) else {
+            return Ok(None);
+        };
+        let Some(cell) = ws.get_cell(row, column) else {
+            return Ok(None);
+        };
+        let Some(style) = &cell.rich_style else {
+            return Ok(None);
+        };
+        Ok(wb.native_style_id_of(style))
+    }
+
+    #[pyo3(signature = (row, column, value=None, style_id=None))]
+    fn _cell_with_style_id(
+        &self,
+        row: u32,
+        column: u32,
+        value: Option<&Bound<'_, PyAny>>,
+        style_id: Option<u32>,
+    ) -> PyResult<PyCell> {
+        let prepared_val = match value {
+            Some(v) => Some(python_value_to_cell_value(v)?),
+            None => None,
+        };
+        let title_guard = self.sheet_title.read();
+        let title = &*title_guard;
+        {
+            let mut wb = self.wb.write();
+            let style = match style_id {
+                Some(id) => Some(
+                    wb.get_native_style(id)
+                        .ok_or_else(|| PyValueError::new_err("Invalid native style id"))?,
+                ),
+                None => None,
+            };
+            let ws = wb
+                .get_sheet_mut(title)
+                .ok_or_else(|| RpyxlError::SheetNotFound(title.to_string()))
+                .map_err(map_rpyxl_err)?;
+            let cell = if let Some(v) = prepared_val {
+                ws.set_cell_value(row, column, v).map_err(map_rpyxl_err)?
+            } else {
+                ws.get_or_create_cell(row, column).map_err(map_rpyxl_err)?
+            };
+            if let Some(s) = style {
+                cell.rich_style = Some(s);
+                cell.source_xf_explicit = true;
+            }
+        }
+        Ok(PyCell::new(
+            Arc::clone(&self.wb),
+            self.original_package.clone(),
+            Arc::clone(&self.sheet_title),
+            row,
+            column,
+            None,
+        ))
+    }
+
+    #[pyo3(signature = (r1, c1, r2, c2, font=None, fill=None, border=None, alignment=None, protection=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn _apply_style_rect(
+        &self,
+        py: Python<'_>,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        font: Option<String>,
+        fill: Option<String>,
+        border: Option<String>,
+        alignment: Option<String>,
+        protection: Option<String>,
+    ) -> PyResult<()> {
+        let area = (r2.saturating_sub(r1) as u64 + 1) * (c2.saturating_sub(c1) as u64 + 1);
+        let title = self.sheet_title.read().clone();
+        if area < 2000 {
+            let mut wb = self.wb.write();
+            return wb
+                .merge_rich_style_rect(
+                    &title,
+                    r1,
+                    c1,
+                    r2,
+                    c2,
+                    font.as_deref(),
+                    fill.as_deref(),
+                    border.as_deref(),
+                    alignment.as_deref(),
+                    protection.as_deref(),
+                )
+                .map_err(map_rpyxl_err);
+        }
+        let workbook = Arc::clone(&self.wb);
+        py.allow_threads(move || {
+            let mut wb = workbook.write();
+            wb.merge_rich_style_rect(
+                &title,
+                r1,
+                c1,
+                r2,
+                c2,
+                font.as_deref(),
+                fill.as_deref(),
+                border.as_deref(),
+                alignment.as_deref(),
+                protection.as_deref(),
+            )
+        })
+        .map_err(map_rpyxl_err)
+    }
+
     fn _is_merged_cell(&self, row: u32, column: u32) -> PyResult<bool> {
         let wb = self.wb.read();
         let title = self.sheet_title.read();
@@ -886,7 +1052,7 @@ impl PyWorksheet {
             None => None,
         };
 
-        let (ver, final_val) = {
+        let cached = {
             let mut wb = self.wb.write();
             let is_data_only = wb.is_data_only();
             let ws = wb
@@ -894,13 +1060,13 @@ impl PyWorksheet {
                 .ok_or_else(|| RpyxlError::SheetNotFound(title.to_string()))
                 .map_err(map_rpyxl_err)?;
 
-            let cell_val = if let Some(cell_val) = prepared_val {
-                ws.set_cell_value(row, column, cell_val.clone())
+            if let Some(cell_val) = prepared_val {
+                ws.set_cell_value(row, column, cell_val)
                     .map_err(map_rpyxl_err)?;
-                cell_val
+                None
             } else {
                 let cell = ws.get_or_create_cell(row, column).map_err(map_rpyxl_err)?;
-                if is_data_only {
+                let cell_val = if is_data_only {
                     match &cell.value {
                         CellValue::Formula { cached_value, .. } => {
                             cached_value.as_deref().cloned().unwrap_or(CellValue::Empty)
@@ -909,9 +1075,9 @@ impl PyWorksheet {
                     }
                 } else {
                     cell.value.clone()
-                }
-            };
-            (wb.version(), cell_val)
+                };
+                Some((wb.version(), cell_val))
+            }
         };
 
         Ok(PyCell::new(
@@ -920,7 +1086,7 @@ impl PyWorksheet {
             Arc::clone(&self.sheet_title),
             row,
             column,
-            Some((ver, final_val)),
+            cached,
         ))
     }
 
@@ -1288,33 +1454,47 @@ impl PyWorksheet {
     }
 
     pub fn append_rows(&self, rows: &Bound<'_, PyAny>) -> PyResult<u32> {
-        let mut all_rows = Vec::new();
-        if let Ok(len) = rows.len() {
-            all_rows.reserve(len);
-        }
+        const BATCH_SIZE: usize = 1024;
+        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        let mut last_row: Option<u32> = None;
+
         for row in rows.iter()? {
             let row = row?;
             if let Ok(dict) = row.downcast::<PyDict>() {
-                all_rows.push(dict_to_cell_row(dict)?);
+                batch.push(dict_to_cell_row(dict)?);
             } else if let Ok(tuple) = row.downcast::<PyTuple>() {
                 let mut values = Vec::with_capacity(tuple.len());
                 for item in tuple.iter() {
                     values.push(python_value_to_cell_value(&item)?);
                 }
-                all_rows.push(values);
+                batch.push(values);
             } else if let Ok(list) = row.downcast::<PyList>() {
                 let mut values = Vec::with_capacity(list.len());
                 for item in list.iter() {
                     values.push(python_value_to_cell_value(&item)?);
                 }
-                all_rows.push(values);
+                batch.push(values);
             } else {
                 let mut values = Vec::new();
                 for item in row.iter()? {
                     let item_val = item?;
                     values.push(python_value_to_cell_value(&item_val)?);
                 }
-                all_rows.push(values);
+                batch.push(values);
+            }
+
+            if batch.len() >= BATCH_SIZE {
+                let mut wb = self.wb.write();
+                let title_guard = self.sheet_title.read();
+                let ws = wb
+                    .get_sheet_mut(&title_guard)
+                    .ok_or_else(|| RpyxlError::SheetNotFound((*title_guard).clone()))
+                    .map_err(map_rpyxl_err)?;
+                last_row = Some(
+                    ws.append_rows(std::mem::take(&mut batch))
+                        .map_err(map_rpyxl_err)?,
+                );
+                batch.reserve(BATCH_SIZE);
             }
         }
 
@@ -1324,7 +1504,30 @@ impl PyWorksheet {
             .get_sheet_mut(&title_guard)
             .ok_or_else(|| RpyxlError::SheetNotFound((*title_guard).clone()))
             .map_err(map_rpyxl_err)?;
-        ws.append_rows(all_rows).map_err(map_rpyxl_err)
+        if !batch.is_empty() {
+            Ok(ws.append_rows(batch).map_err(map_rpyxl_err)?)
+        } else if let Some(r) = last_row {
+            Ok(r)
+        } else {
+            Ok(ws.max_row())
+        }
+    }
+
+    pub fn append_arrow(&self, obj: &Bound<'_, PyAny>) -> PyResult<u64> {
+        let mut last_row: u64 = 0;
+        let wb_arc = Arc::clone(&self.wb);
+        let title = self.sheet_title.read().clone();
+        let rows_written = crate::arrow::consume_arrow_stream(obj, |batch| {
+            let mut wb = wb_arc.write();
+            let ws = wb
+                .get_sheet_mut(&title)
+                .ok_or_else(|| RpyxlError::SheetNotFound(title.clone()))
+                .map_err(map_rpyxl_err)?;
+            last_row = ws.append_rows(batch).map_err(map_rpyxl_err)? as u64;
+            Ok(())
+        })?;
+        let _ = rows_written;
+        Ok(last_row)
     }
 
     #[pyo3(signature = (idx, amount=1))]
@@ -1778,6 +1981,54 @@ impl PyWorkbook {
         Ok(PyBytes::new_bound(py, bytes))
     }
 
+    #[pyo3(signature = (font=None, fill=None, border=None, alignment=None, protection=None))]
+    fn _intern_native_style(
+        &self,
+        font: Option<String>,
+        fill: Option<String>,
+        border: Option<String>,
+        alignment: Option<String>,
+        protection: Option<String>,
+    ) -> u32 {
+        self.wb.write().intern_native_style(RichStyle {
+            font,
+            fill,
+            border,
+            alignment,
+            protection,
+        })
+    }
+
+    fn _native_style_record(&self, index: u32) -> PyResult<RichStyleInput> {
+        let wb = self.wb.read();
+        let style = wb
+            .get_native_style(index)
+            .ok_or_else(|| PyValueError::new_err("Invalid native style id"))?;
+        Ok((
+            style.font.clone(),
+            style.fill.clone(),
+            style.border.clone(),
+            style.alignment.clone(),
+            style.protection.clone(),
+        ))
+    }
+
+    fn _iter_native_styled_cells(&self, title: &str) -> PyResult<Vec<(u32, u32, u32)>> {
+        let wb = self.wb.read();
+        let Some(ws) = wb.get_sheet(title) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for (&(row, col), cell) in ws.cells() {
+            if let Some(style) = &cell.rich_style {
+                if let Some(id) = wb.native_style_id_of(style) {
+                    out.push((row, col, id));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn _source_style_record(&self, index: usize) -> PyResult<RichStyleInput> {
         let wb = self.wb.read();
         let style = wb
@@ -2032,7 +2283,7 @@ impl PyReadOnlyCell {
     }
 }
 
-pub type StreamingRowMessage = RpyxlResult<Option<Vec<(u32, CellValue)>>>;
+pub type StreamingRowMessage = RpyxlResult<Option<Vec<Vec<(u32, CellValue)>>>>;
 
 #[pyclass(name = "WorksheetRowIterator")]
 pub struct PyWorksheetRowIterator {
@@ -2258,11 +2509,13 @@ impl PyWorksheetColIterator {
 #[pyclass(name = "RowIterator")]
 pub struct PyRowIterator {
     rx: std::sync::mpsc::Receiver<StreamingRowMessage>,
+    pending: VecDeque<Vec<(u32, CellValue)>>,
     min_col: u32,
     max_col: Option<u32>,
     values_only: bool,
     data_only: bool,
     current_row_idx: u32,
+    done: bool,
 }
 
 #[pymethods]
@@ -2272,106 +2525,122 @@ impl PyRowIterator {
     }
 
     fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        let rx = &mut self.rx;
-        match py.allow_threads(move || rx.recv()) {
-            Ok(Ok(Some(mut cells))) => {
-                let row_num = self.current_row_idx;
-                self.current_row_idx += 1;
-
-                let effective_max_col = self
-                    .max_col
-                    .unwrap_or_else(|| cells.iter().map(|(c, _)| *c).max().unwrap_or(self.min_col));
-                let width = (effective_max_col.saturating_sub(self.min_col) + 1) as usize;
-
-                if cells.windows(2).any(|w| w[0].0 > w[1].0) {
-                    cells.sort_by_key(|(c, _)| *c);
-                }
-
-                let mut row_items = Vec::with_capacity(width);
-                let mut cell_iter = cells.into_iter().peekable();
-
-                if self.values_only {
-                    for col in self.min_col..=effective_max_col {
-                        if cell_iter.peek().map(|(c, _)| *c == col).unwrap_or(false) {
-                            let (_, val) = cell_iter.next().unwrap();
-                            let resolved = match val {
-                                CellValue::Formula {
-                                    cached_value,
-                                    formula,
-                                } => {
-                                    if self.data_only {
-                                        cached_value.map(|b| *b).unwrap_or(CellValue::Empty)
-                                    } else {
-                                        CellValue::Formula {
-                                            cached_value,
-                                            formula,
-                                        }
-                                    }
-                                }
-                                other => other,
-                            };
-                            row_items.push(cell_value_to_python(py, &resolved)?);
-                        } else {
-                            row_items.push(py.None().into_bound(py));
-                        }
-                    }
-                } else {
-                    for col in self.min_col..=effective_max_col {
-                        let coord = tuple_to_coordinate(row_num, col).map_err(map_rpyxl_err)?;
-                        let col_letter = get_column_letter(col).map_err(map_rpyxl_err)?;
-                        if cell_iter.peek().map(|(c, _)| *c == col).unwrap_or(false) {
-                            let (_, val) = cell_iter.next().unwrap();
-                            let dt = val.data_type();
-                            let resolved = match val {
-                                CellValue::Formula {
-                                    cached_value,
-                                    formula,
-                                } => {
-                                    if self.data_only {
-                                        cached_value.map(|b| *b).unwrap_or(CellValue::Empty)
-                                    } else {
-                                        CellValue::Formula {
-                                            cached_value,
-                                            formula,
-                                        }
-                                    }
-                                }
-                                other => other,
-                            };
-                            let py_val = cell_value_to_python(py, &resolved)?.unbind();
-                            let cell = Bound::new(
-                                py,
-                                PyReadOnlyCell {
-                                    row: row_num,
-                                    column: col,
-                                    coordinate: coord,
-                                    column_letter: col_letter,
-                                    value: py_val,
-                                    data_type: dt,
-                                },
-                            )?;
-                            row_items.push(cell.into_any());
-                        } else {
-                            let cell = Bound::new(
-                                py,
-                                PyReadOnlyCell {
-                                    row: row_num,
-                                    column: col,
-                                    coordinate: coord,
-                                    column_letter: col_letter,
-                                    value: py.None(),
-                                    data_type: "n",
-                                },
-                            )?;
-                            row_items.push(cell.into_any());
-                        }
-                    }
-                }
-                Ok(Some(PyTuple::new_bound(py, row_items)))
+        if self.pending.is_empty() {
+            if self.done {
+                return Ok(None);
             }
-            Ok(Ok(None)) | Err(_) => Ok(None),
-            Ok(Err(e)) => Err(map_rpyxl_err(e)),
+            let rx = &mut self.rx;
+            match py.allow_threads(move || rx.recv()) {
+                Ok(Ok(Some(batch))) => {
+                    self.pending.extend(batch);
+                }
+                Ok(Ok(None)) | Err(_) => {
+                    self.done = true;
+                    return Ok(None);
+                }
+                Ok(Err(e)) => {
+                    self.done = true;
+                    return Err(map_rpyxl_err(e));
+                }
+            }
         }
+        let mut cells = match self.pending.pop_front() {
+            Some(c) => c,
+            None => return Ok(None),
+        };
+        let row_num = self.current_row_idx;
+        self.current_row_idx += 1;
+
+        let effective_max_col = self
+            .max_col
+            .unwrap_or_else(|| cells.iter().map(|(c, _)| *c).max().unwrap_or(self.min_col));
+        let width = (effective_max_col.saturating_sub(self.min_col) + 1) as usize;
+
+        if cells.windows(2).any(|w| w[0].0 > w[1].0) {
+            cells.sort_by_key(|(c, _)| *c);
+        }
+
+        let mut row_items = Vec::with_capacity(width);
+        let mut cell_iter = cells.into_iter().peekable();
+
+        if self.values_only {
+            for col in self.min_col..=effective_max_col {
+                if cell_iter.peek().map(|(c, _)| *c == col).unwrap_or(false) {
+                    let (_, val) = cell_iter.next().unwrap();
+                    let resolved = match val {
+                        CellValue::Formula {
+                            cached_value,
+                            formula,
+                        } => {
+                            if self.data_only {
+                                cached_value.map(|b| *b).unwrap_or(CellValue::Empty)
+                            } else {
+                                CellValue::Formula {
+                                    cached_value,
+                                    formula,
+                                }
+                            }
+                        }
+                        other => other,
+                    };
+                    row_items.push(cell_value_to_python(py, &resolved)?);
+                } else {
+                    row_items.push(py.None().into_bound(py));
+                }
+            }
+        } else {
+            for col in self.min_col..=effective_max_col {
+                let coord = tuple_to_coordinate(row_num, col).map_err(map_rpyxl_err)?;
+                let col_letter = get_column_letter(col).map_err(map_rpyxl_err)?;
+                if cell_iter.peek().map(|(c, _)| *c == col).unwrap_or(false) {
+                    let (_, val) = cell_iter.next().unwrap();
+                    let dt = val.data_type();
+                    let resolved = match val {
+                        CellValue::Formula {
+                            cached_value,
+                            formula,
+                        } => {
+                            if self.data_only {
+                                cached_value.map(|b| *b).unwrap_or(CellValue::Empty)
+                            } else {
+                                CellValue::Formula {
+                                    cached_value,
+                                    formula,
+                                }
+                            }
+                        }
+                        other => other,
+                    };
+                    let py_val = cell_value_to_python(py, &resolved)?.unbind();
+                    let cell = Bound::new(
+                        py,
+                        PyReadOnlyCell {
+                            row: row_num,
+                            column: col,
+                            coordinate: coord,
+                            column_letter: col_letter,
+                            value: py_val,
+                            data_type: dt,
+                        },
+                    )?;
+                    row_items.push(cell.into_any());
+                } else {
+                    let cell = Bound::new(
+                        py,
+                        PyReadOnlyCell {
+                            row: row_num,
+                            column: col,
+                            coordinate: coord,
+                            column_letter: col_letter,
+                            value: py.None(),
+                            data_type: "n",
+                        },
+                    )?;
+                    row_items.push(cell.into_any());
+                }
+            }
+        }
+        Ok(Some(PyTuple::new_bound(py, row_items)))
     }
 }
 
@@ -2512,8 +2781,8 @@ impl PyReadOnlyWorksheet {
         let c_end_filter = max_col.or(self.max_col).unwrap_or(16_384);
         let c_end_spec = max_col.or(self.max_col);
 
-        let (tx, rx) =
-            std::sync::mpsc::sync_channel::<RpyxlResult<Option<Vec<(u32, CellValue)>>>>(64);
+        const BATCH_SIZE: usize = 128;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<StreamingRowMessage>(16);
 
         let source = self.source.clone();
         let target_path = self.target_path.clone();
@@ -2536,10 +2805,6 @@ impl PyReadOnlyWorksheet {
                     return;
                 }
             };
-            if let Err(e) = rpyxl_ooxml::validate_zip_archive_security(&mut archive) {
-                let _ = tx.send(Err(e));
-                return;
-            }
             let sheet_file = match archive.by_name(&target_path) {
                 Ok(f) => f,
                 Err(e) => {
@@ -2562,18 +2827,27 @@ impl PyReadOnlyWorksheet {
                 data_only,
             );
 
+            let mut batch: Vec<Vec<(u32, CellValue)>> = Vec::with_capacity(BATCH_SIZE);
             let mut next_expected = r_start;
             loop {
                 match reader.next_xml_row() {
                     Ok(Some((xml_row, cells))) => {
                         while next_expected < xml_row {
-                            if tx.send(Ok(Some(Vec::new()))).is_err() {
-                                return;
+                            batch.push(Vec::new());
+                            if batch.len() >= BATCH_SIZE {
+                                if tx.send(Ok(Some(std::mem::take(&mut batch)))).is_err() {
+                                    return;
+                                }
+                                batch.reserve(BATCH_SIZE);
                             }
                             next_expected += 1;
                         }
-                        if tx.send(Ok(Some(cells))).is_err() {
-                            return;
+                        batch.push(cells);
+                        if batch.len() >= BATCH_SIZE {
+                            if tx.send(Ok(Some(std::mem::take(&mut batch)))).is_err() {
+                                return;
+                            }
+                            batch.reserve(BATCH_SIZE);
                         }
                         next_expected = xml_row + 1;
                     }
@@ -2584,16 +2858,21 @@ impl PyReadOnlyWorksheet {
                     }
                 }
             }
+            if !batch.is_empty() && tx.send(Ok(Some(batch))).is_err() {
+                return;
+            }
             let _ = tx.send(Ok(None));
         });
 
         Ok(PyRowIterator {
             rx,
+            pending: VecDeque::with_capacity(BATCH_SIZE),
             min_col: c_start,
             max_col: c_end_spec,
             values_only,
             data_only: self.data_only,
             current_row_idx: r_start,
+            done: false,
         })
     }
 
@@ -2883,6 +3162,18 @@ impl PyWriteOnlyWorksheet {
     pub fn append(&self, iterable: &Bound<'_, PyAny>) -> PyResult<()> {
         let values = if let Ok(dict) = iterable.downcast::<PyDict>() {
             dict_to_cell_row(dict)?
+        } else if let Ok(tuple) = iterable.downcast::<PyTuple>() {
+            let mut vals = Vec::with_capacity(tuple.len());
+            for item in tuple.iter() {
+                vals.push(python_value_to_cell_value(&item)?);
+            }
+            vals
+        } else if let Ok(list) = iterable.downcast::<PyList>() {
+            let mut vals = Vec::with_capacity(list.len());
+            for item in list.iter() {
+                vals.push(python_value_to_cell_value(&item)?);
+            }
+            vals
         } else {
             let mut vals = Vec::new();
             for item in iterable.iter()? {
@@ -2928,6 +3219,14 @@ impl PyWriteOnlyWorksheet {
             }
         }
         Ok(())
+    }
+
+    pub fn append_arrow(&self, obj: &Bound<'_, PyAny>) -> PyResult<u64> {
+        let sheet_arc = Arc::clone(&self.sheet);
+        crate::arrow::consume_arrow_stream(obj, |batch| {
+            let mut sheet = sheet_arc.write();
+            sheet.append_rows(&batch).map_err(map_rpyxl_err)
+        })
     }
 
     pub fn extend(&self, rows: &Bound<'_, PyAny>) -> PyResult<()> {

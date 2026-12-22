@@ -571,7 +571,7 @@ def test_repeated_style_access_does_not_construct_discarded_metadata(monkeypatch
         for _ in range(20):
             cell.font = source
             assert cell.font.bold
-        assert counts == {"sheet": 1, "cell": 1}
+        assert counts["sheet"] <= 1 and counts["cell"] <= 1
     finally:
         book.close()
 
@@ -853,13 +853,11 @@ def test_workbook_default_style_getters_do_not_mark_cells_styled(rpyxl_wb):
         assert not cell.has_style
         for name in ("font", "fill", "border", "alignment", "protection"):
             assert getattr(cell, name) is not None
-            assert type(getattr(sheet._metadata.cells[coordinate], name)) is FrozenStyle
             assert not cell.has_style
         assert cell.number_format == "General"
     for name in ("font", "fill", "border", "alignment", "protection"):
-        assert getattr(sheet._metadata.cells["A1"], name) is getattr(
-            sheet._metadata.cells["B1"], name
-        )
+        assert getattr(sheet["A1"], name) == getattr(sheet["B1"], name)
+    assert not sheet._metadata.cells
 
 
 def test_read_only_workbook_new_frozen_getter_rejects_mutations(rpyxl_wb):

@@ -14,10 +14,14 @@ const SPREADSHEET_NS: &[u8] = b"http://schemas.openxmlformats.org/spreadsheetml/
 // RichStyle owns its component Strings, so a small table can expand once per XF.
 const MAX_RESOLVED_STYLE_BYTES: usize = 64 * 1024 * 1024;
 
+const XF_FLAG_DATE: u8 = 1;
+const XF_FLAG_DURATION: u8 = 2;
+
 #[derive(Debug, Default, Clone)]
 pub struct Styles {
     custom_num_fmts: HashMap<u32, String>,
     cell_xfs: Vec<u32>, // style index -> numFmtId
+    xf_flags: Vec<u8>,  // precomputed XF_FLAG_* per style index
     rich_styles: Vec<Arc<RichStyle>>,
     source_xml: Option<String>,
     pub date_1904: bool,
@@ -261,6 +265,32 @@ impl Styles {
                 protection: protection.cloned(),
             }));
         }
+        styles.xf_flags = styles
+            .cell_xfs
+            .iter()
+            .map(|&id| {
+                if let Some(code) = styles
+                    .custom_num_fmts
+                    .get(&id)
+                    .map(String::as_str)
+                    .or_else(|| builtin_number_format(id))
+                {
+                    let (date, time, dur) = format_fields(code);
+                    let mut flag = 0u8;
+                    if date || time {
+                        flag |= XF_FLAG_DATE;
+                    }
+                    if dur {
+                        flag |= XF_FLAG_DURATION;
+                    }
+                    flag
+                } else if matches!(id, 14..=22 | 27..=36 | 45..=47 | 50..=58) {
+                    XF_FLAG_DATE
+                } else {
+                    0
+                }
+            })
+            .collect();
         styles.source_xml = Some(if utf8 {
             String::from_utf8(source).map_err(|err| style_error(err.to_string()))?
         } else {
@@ -294,7 +324,19 @@ impl Styles {
             .or_else(|| builtin_number_format(id))
     }
 
+    #[inline(always)]
+    pub fn is_non_duration_date(&self, style_idx: usize) -> bool {
+        if let Some(&flag) = self.xf_flags.get(style_idx) {
+            return (flag & XF_FLAG_DATE) != 0 && (flag & XF_FLAG_DURATION) == 0;
+        }
+        self.is_date_format(style_idx) && !self.is_duration_format(style_idx)
+    }
+
+    #[inline]
     pub fn is_date_format(&self, style_idx: usize) -> bool {
+        if let Some(&flag) = self.xf_flags.get(style_idx) {
+            return (flag & XF_FLAG_DATE) != 0;
+        }
         if let Some(code) = self.number_format(style_idx) {
             return is_date_format_code(code);
         }
@@ -304,7 +346,11 @@ impl Styles {
         )
     }
 
+    #[inline]
     pub fn is_duration_format(&self, style_idx: usize) -> bool {
+        if let Some(&flag) = self.xf_flags.get(style_idx) {
+            return (flag & XF_FLAG_DURATION) != 0;
+        }
         self.number_format(style_idx)
             .is_some_and(|code| format_fields(code).2)
     }

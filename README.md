@@ -8,38 +8,39 @@
 
 RPyXL is a high-performance Python spreadsheet library providing a drop-in **[openpyxl](https://foss.heptapod.net/openpyxl/openpyxl)-compatible API**, powered by a memory-efficient Rust core built with [PyO3](https://pyo3.rs/) and [Maturin](https://www.maturin.rs/).
 
-**Version 0.5.1** delivers major performance optimizations for styled writes, native freeze panes OOXML serialization, and smart whitespace preservation—delivering a **7.0x speedup** on styled workbook saves, **2.2x faster** total styled write throughput over openpyxl 3.1.5, smaller output files, and up to **130x speedups** on in-memory operations while maintaining **100% roundtrip data fidelity**.
+**Version 0.6.0** delivers major speed, CPU, and memory optimizations across the entire Rust + Python stack—achieving up to **4.02x faster** bulk styled writes (**18.0x faster** than openpyxl), **6.77x faster** styled workbook saves (**0.21 s** vs 1.42 s on 250k cells), **49% lower peak RSS** on styled writes (now **47 MB lower** than openpyxl), **2.15x faster** read-only streaming (**-54% CPU**), pure-Rust `zlib-rs` compression, and **zero-copy Apache Arrow C Data Interface** ingestion (`__arrow_c_stream__`)—with only `+0.1 MB` wheel size growth (`1.3 MB` → `1.4 MB`).
 
 ---
 
-## Performance Highlights: openpyxl 3.1.5 vs RPyXL 0.5.1
+## Performance Highlights: openpyxl 3.1.5 vs RPyXL 0.5.1 vs RPyXL 0.6.0
 
-The following live head-to-head benchmark compares `openpyxl 3.1.5` against `rpyxl 0.5.1` on Python 3.12 (Apple Silicon, 8 CPU cores):
+The following isolated-subprocess benchmarks (5 repeats + warmup per `rpyxl` run, 3 repeats for `openpyxl`, Linux `x86_64`, 4 cores, Python 3.12, Rust 1.100 with `opt-level=3` and `lto="fat"`) compare wall-clock median, total CPU time (`user + sys`), kernel peak RSS, and output file size:
 
-### 1. Ingestion, Export & Mutation Throughput
+### 1. Head-to-Head Suite (50,000 rows × 5 cols = 250,000 cells; Multi-Sheet = 500,000 cells)
 
-| Operation / Workload Scale | openpyxl (3.1.5) | RPyXL (0.5.1) | Speedup | Throughput (RPyXL) |
-| :--- | :---: | :---: | :---: | :---: |
-| **Standard Export / Save** (10k rows × 10 cols) | 1.84 s | **0.15 s** | **12.56x faster** | **68,183 rows/s** |
-| **Streaming Write-Only** (50k rows × 10 cols) | 10.42 s | **1.01 s** | **10.28x faster** | **49,317 rows/s** |
-| **Roundtrip Write + Read** (5k rows × 10 cols) | 2.19 s | **0.23 s** | **9.39x faster** | 21,427 rows/s |
-| **Row Appending** (5k rows, 50k cells) | 0.21 s | **0.020 s** | **10.45x faster** | 243,640 rows/s |
-| **In-Memory Row Iteration** (`iter_rows`) | 0.057 s | **0.0084 s** | **6.83x faster** | **5,958,292 cells/s** |
-| **Full Read (Standard)** (10k rows × 10 cols) | 2.10 s | **0.29 s** | **7.25x faster** | 34,493 rows/s |
-| **Streaming Read-Only** (10k rows × 10 cols) | 1.32 s | **0.20 s** | **6.46x faster** | 48,955 rows/s |
-| **Time to First Row (TTFR)** | 8.21 ms | **2.19 ms** | **3.74x faster** | Instantaneous |
-| **Workbook Creation** (100 workbooks) | 0.055 s | **0.0004 s** | **130.8x faster** | **238,214 wb/s** |
+| Workload Scenario | `openpyxl 3.1.5` | `rpyxl 0.5.1` | **`rpyxl 0.6.0`** | vs `v0.5.1` | vs `openpyxl` | CPU Δ (vs `0.5.1`) | Peak RSS Δ (vs `0.5.1`) | Output Size |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Plain Write** (50k×5) | 6.002 s | 0.463 s | **0.368 s** | **1.26x** | **16.3x** | 0.489 → **0.401 s** (−18%) | 115.3 → **114.0 MB** (−1%) | 1,513 → **1,489 KB** |
+| **Batch Append** (`append_rows`) | — | 0.466 s | **0.361 s** | **1.29x** | — | 0.490 → **0.383 s** (−22%) | 123.8 → **113.9 MB** (−8%) | 1,513 → **1,489 KB** |
+| **Write-Only** (50k×5) | 6.094 s | 0.353 s | **0.254 s** | **1.39x** | **24.0x** | 0.351 → **0.250 s** (−29%) | 37.4 → 38.9 MB (+4%) | 1,510 → **1,489 KB** |
+| **Styled Write** (50k×5) | 12.457 s | 4.954 s | **2.589 s** | **1.91x** | **4.8x** | 4.969 → **2.568 s** (−48%) | 228.0 → **115.5 MB** (**−49%**) | 1,538 → **1,532 KB** |
+| **Styled Save Phase** (250k cells) | 5.985 s | 1.422 s | **0.210 s** | **6.77x** | **28.5x** | — | — | — |
+| **Styled Bulk** (`apply_style`) | 12.457 s | 2.783 s | **0.691 s** | **4.02x** | **18.0x** | 2.813 → **0.733 s** (**−74%**) | 236.4 → **115.4 MB** (**−51%**) | 1,538 → **1,532 KB** |
+| **Standard Read** (50k×5) | 7.239 s | 0.620 s | **0.470 s** | **1.32x** | **15.4x** | 0.615 → **0.464 s** (−25%) | 87.9 → **87.8 MB** (0%) | — |
+| **Read-Only Stream** (50k×5) | 6.746 s | 0.604 s | **0.281 s** | **2.15x** | **24.0x** | 0.785 → **0.358 s** (**−54%**) | 37.4 → 38.9 MB (+4%) | — |
+| **Multi-Sheet Write** (4×25k×5) | 12.035 s | 0.877 s | **0.669 s** | **1.31x** | **18.0x** | 0.954 → **0.726 s** (−24%) | 199.8 → **168.2 MB** (**−16%**) | 3,026 → **2,978 KB** |
+| **Multi-Sheet Read** (4×25k×5) | 14.378 s | 0.484 s | **0.426 s** | **1.14x** | **33.7x** | 1.309 → **1.042 s** (−20%) | 182.1 → **174.3 MB** (−4%) | — |
+| **Arrow Write** (50k×5) | — | 0.486 s | **0.339 s** | **1.43x** | — | 0.514 → **0.369 s** (−28%) | 194.5 → **182.6 MB** (−6%) | 1,513 → **1,489 KB** |
 
-### 2. Large-Scale & Styled Ingestion (50,000 rows × 5 cols = 250,000 cells)
+> Styled write peak RSS in **v0.6.0 (115.5 MB)** is now **47.4 MB lower than `openpyxl 3.1.5` (162.9 MB)**.
 
-Measured via `benchmarks/benchmark_people_write.py` with 5 interleaved repetitions per library:
+### 2. Graphical Benchmark Results
 
-| Workload Scenario (50,000 rows × 5 cols) | openpyxl (3.1.5) | RPyXL (0.5.1) | Speedup | Output Size |
-| :--- | :---: | :---: | :---: | :---: |
-| **Plain Write (Normal Mode)** | 6.75 s | **0.63 s** | **10.65x faster** | **1.55 MB** vs 1.62 MB |
-| **Streaming Write-Only** | 5.62 s | **0.53 s** | **10.50x faster** | **1.55 MB** vs 1.62 MB |
-| **Styled Write (Fonts, Fills, Alignment, Freeze Panes)** | 12.53 s | **5.66 s** | **2.21x faster** | **1.57 MB** vs 1.63 MB |
-| **Styled Save Phase Alone (250k cells)** | 6.17 s | **1.62 s** | **3.81x faster** | — |
+![Wall Time and Speedup: rpyxl v0.5.1 vs v0.6.0](benchmarks/reports/v060_wall_time_comparison.png)
+
+![CPU Efficiency and Peak Memory RSS: rpyxl v0.5.1 vs v0.6.0](benchmarks/reports/v060_cpu_and_memory_comparison.png)
+
+![Head-to-Head vs openpyxl 3.1.5 and Styled Build vs Save Breakdown](benchmarks/reports/v060_openpyxl_and_styled_breakdown.png)
 
 ### 3. Cross-Library Roundtrip Fidelity
 
@@ -50,16 +51,16 @@ Measured via `benchmarks/benchmark_people_write.py` with 5 interleaved repetitio
 
 ---
 
-## What's New in Version 0.5.1 (vs 0.5.0)
+## What's New in Version 0.6.0 (vs 0.5.1)
 
-| Capability / Subsystem | Prior Release (0.5.0) | Current Release (0.5.1) | Optimization Impact |
+| Capability / Subsystem | Prior Release (0.5.1) | Current Release (0.6.0) | Optimization Impact |
 | :--- | :---: | :---: | :--- |
-| **Styled Save Phase** (250k cells) | 9.20 s | **1.31 s** | 🚀 **7.0x faster**: Pre-cached cell coordinates, fast ASCII letter lookups, and direct interned style records |
-| **Total Styled Write** (50k rows) | 13.87 s | **5.66 s** (or **4.24 s** with bulk API) | 🚀 **2.2x to 3.2x faster**: Outperforms openpyxl across full end-to-end styled document creation |
-| **Native Freeze Panes** | Fallback to ZIP extraction & XML re-parse | Direct native OOXML serialization | ⚡ Native freeze panes support in `rpyxl-core`, `rpyxl-ooxml`, eliminating heavy Python ZIP re-serialization |
-| **Smart XML Whitespace** | Emitted `xml:space="preserve"` unconditionally | Only emitted when strings contain leading/trailing spaces | 📦 **~4% smaller output**: Output files now smaller than openpyxl (1.57 MB vs 1.63 MB on 50k rows) |
-| **Bulk Range Styling** | N/A | `ws.apply_style("A1:E50000", ...)` | ⚡ Snapshots and interns styles once before vectorized application across entire rectangular ranges |
-| **Direct Style Keywords** | N/A | `ws.cell(..., font=..., fill=...)` | ⚡ Single-statement cell allocation with style assignment avoids multiple PyO3 property setter roundtrips |
+| **Native Rust Style Pool** | Per-cell Python `CellMetadata` + 3 save-time passes | Rust `native_style_pool` + integer transition table + lazy flush | 🚀 **6.77x faster styled save** (0.21 s), **4.02x faster bulk**, **−49% peak RSS** |
+| **Compression & I/O** | `miniz_oxide` + unbuffered temp file | Pure-Rust `zlib-rs` + 128 KiB `BufWriter` + `lto="fat"` | ⚡ **1.26x–1.43x faster** across reads/writes, smaller `.xlsx` files |
+| **Batched Read-Only Streaming** | 1 row per `mpsc` message, GIL drop per row | 128-row batched `VecDeque` + single ZIP security check | ⚡ **2.15x faster** streaming reads (**−54% CPU**) |
+| **Single-Pass XML & Streaming Writer** | Triple attribute scan + full-sheet XML `String` | Short-circuited framing + single-pass attrs + chunked `ZipWriter` | 🧠 Lower peak RAM and faster editable `load_workbook()` |
+| **Arrow C Data Interface** | Row-by-row Python boxing for DataFrames | Zero-dependency `__arrow_c_stream__` (`append_arrow()`) | 🔥 Zero per-cell Python boxing for Polars, PyArrow, and Pandas |
+| **Reader & PyO3 Hot Loops** | Per-cell date format parsing, uncached `datetime` | Precomputed `Styles::xf_flags`, `fast-float2`, `memchr`, `FxHashMap`, `GILOnceCell` | ⚡ **−18% to −29% CPU** on plain, read, and write-only workloads |
 
 ---
 

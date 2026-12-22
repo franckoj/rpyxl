@@ -74,10 +74,20 @@ class Workbook(metaclass=_WorkbookMeta):
         self._closed = False
         self._read_only = getattr(self._native, "read_only", False)
         self._native_style_reader = None
+        self._native_style_writer = None
         if self._native_package_api and self._has_original:
             from .._native_style_read import NativeStyleReader
 
             self._native_style_reader = NativeStyleReader(self)
+        elif (
+            not self.read_only
+            and not self.write_only
+            and not self._has_original
+            and hasattr(self._native, "_intern_native_style")
+        ):
+            from .._native_style_write import NativeStyleWriter
+
+            self._native_style_writer = NativeStyleWriter(self)
         if _source is not None and not self.read_only and not self._native_package_api:
             book = self._ensure_metadata()
             for title, metadata in book.sheets.items():
@@ -116,6 +126,8 @@ class Workbook(metaclass=_WorkbookMeta):
         if load_original is not None:
             full = load_original
         full = full or self.read_only
+        if self._native_style_writer is not None and self._native_style_writer.active:
+            self._native_style_writer.flush()
         if full and not self._full_metadata_loaded:
             if self._has_original:
                 if self.read_only:

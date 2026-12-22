@@ -128,7 +128,9 @@ def test_new_book_checks_eligibility_once_per_save(monkeypatch, package_api, ric
             book.properties.title = "Rich metadata"
         for save_number in range(1, 3):
             saved = openpyxl.load_workbook(_save(book))
-            assert check.call_count == save_number
+            # Pure-native styled books bypass the Python metadata overlay check entirely.
+            expected_checks = save_number if rich else (save_number if package_api else 0)
+            assert check.call_count == expected_checks
             assert apply.call_count == (save_number if rich else 0)
             assert saved.active["A1"].font.bold
             if rich:
@@ -144,7 +146,7 @@ def test_direct_unknown_attribute_mutation_changes_next_save_eligibility(monkeyp
     monkeypatch.setattr(_metadata, "apply_metadata", apply)
     with Workbook() as book:
         book.active["A1"].font = Font(bold=True)
-        sheet = book._book.sheets[book.active.title]
+        sheet = book.active._metadata
         model = {"book": book._book, "sheet": sheet, "cell": sheet.cells["A1"]}[target]
         _save(book)
         assert check.call_count == 1
@@ -169,7 +171,7 @@ def test_annotation_and_nested_style_mutation_between_saves(monkeypatch):
     with Workbook() as book:
         book.active["A1"].font = Font(bold=True, color="FF123456")
         _save(book)
-        cell = book._book.sheets[book.active.title].cells["A1"]
+        cell = book.active._metadata.cells["A1"]
         cell.comment = Comment("Direct annotation", "Author")
         book.active["A1"].font.color.rgb = "FFABCDEF"
         saved = openpyxl.load_workbook(_save(book))

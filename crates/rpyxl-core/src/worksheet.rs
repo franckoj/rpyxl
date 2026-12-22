@@ -252,6 +252,82 @@ impl Worksheet {
         }
     }
 
+    #[inline]
+    pub fn set_cell_rich_style(
+        &mut self,
+        row: u32,
+        column: u32,
+        style: Arc<crate::cell::RichStyle>,
+    ) -> RpyxlResult<()> {
+        let cell = self.get_or_create_cell(row, column)?;
+        cell.rich_style = Some(style);
+        cell.source_xf_explicit = true;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn clear_cell_rich_style(&mut self, row: u32, column: u32) {
+        if let Some(cell) = self.cells.get_mut(&(row, column)) {
+            cell.rich_style = None;
+            cell.source_xf_explicit = false;
+        }
+    }
+
+    pub fn apply_rich_style_rect(
+        &mut self,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        style: Arc<crate::cell::RichStyle>,
+    ) -> RpyxlResult<()> {
+        if r1 < MIN_ROW || r2 > MAX_ROW || r1 > r2 {
+            return Err(RpyxlError::RowOutOfBounds(if r1 < MIN_ROW {
+                r1
+            } else {
+                r2
+            }));
+        }
+        if c1 < MIN_COLUMN || c2 > MAX_COLUMN || c1 > c2 {
+            return Err(RpyxlError::ColumnOutOfBounds(if c1 < MIN_COLUMN {
+                c1
+            } else {
+                c2
+            }));
+        }
+        self.update_bounds(r1, c1);
+        self.update_bounds(r2, c2);
+        for row in r1..=r2 {
+            for col in c1..=c2 {
+                let cell = self
+                    .cells
+                    .entry((row, col))
+                    .or_insert_with(|| Cell::new(row, col, CellValue::Empty));
+                cell.rich_style = Some(Arc::clone(&style));
+                cell.source_xf_explicit = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_merged_style_rect<F>(&mut self, r1: u32, c1: u32, r2: u32, c2: u32, mut merge: F)
+    where
+        F: FnMut(Option<&Arc<crate::cell::RichStyle>>) -> Arc<crate::cell::RichStyle>,
+    {
+        self.update_bounds(r1, c1);
+        self.update_bounds(r2, c2);
+        for row in r1..=r2 {
+            for col in c1..=c2 {
+                let cell = self
+                    .cells
+                    .entry((row, col))
+                    .or_insert_with(|| Cell::new(row, col, CellValue::Empty));
+                cell.rich_style = Some(merge(cell.rich_style.as_ref()));
+                cell.source_xf_explicit = true;
+            }
+        }
+    }
+
     pub fn freeze_panes(&self) -> Option<&str> {
         self.freeze_panes.as_deref()
     }

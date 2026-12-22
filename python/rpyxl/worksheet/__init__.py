@@ -68,6 +68,8 @@ class Worksheet:
 
     @property
     def freeze_panes(self):
+        if self.parent._book is None and hasattr(self._native, "freeze_panes"):
+            return self._native.freeze_panes
         val = self._metadata.freeze_panes
         if val is None and hasattr(self._native, "freeze_panes"):
             return self._native.freeze_panes
@@ -81,11 +83,12 @@ class Worksheet:
             col, row = coordinate_parts(value)
             value = coordinate(col, row)
         coord = None if value == "A1" else value
-        self._metadata.freeze_panes = coord
+        if self.parent._book is not None:
+            self._metadata.freeze_panes = coord
         try:
             self._native.freeze_panes = coord
         except (AttributeError, TypeError):
-            pass
+            self._metadata.freeze_panes = coord
 
     @property
     def sheet_state(self):
@@ -189,6 +192,17 @@ class Worksheet:
             or alignment is not None
             or protection is not None
         ):
+            writer = self.parent._native_style_writer
+            if writer is not None and writer.active and cell._metadata is None:
+                if writer.set_components(
+                    cell,
+                    font=font,
+                    fill=fill,
+                    border=border,
+                    alignment=alignment,
+                    protection=protection,
+                ):
+                    return cell
             cells = self._cells
             coord = cell.coordinate
             meta = cells.get(coord)
@@ -221,6 +235,21 @@ class Worksheet:
         """Apply styles across a cell range in a fast bulk operation."""
         self._check_writable()
         c1, r1, c2, r2 = range_bounds(range_string)
+        writer = self.parent._native_style_writer
+        if writer is not None and writer.active:
+            if writer.apply_style_rect(
+                self,
+                r1,
+                c1,
+                r2,
+                c2,
+                font=font,
+                fill=fill,
+                border=border,
+                alignment=alignment,
+                protection=protection,
+            ):
+                return
         pool = self.parent._style_pool
         f = pool.assign(font) if font is not None else None
         fi = pool.assign(fill) if fill is not None else None
@@ -264,13 +293,25 @@ class Worksheet:
         self._check_writable()
         return self._native.append(iterable)
 
+    def append_arrow(self, arrow_obj):
+        """Ingest a Polars/PyArrow/Pandas object implementing __arrow_c_stream__ with zero Python boxing."""
+        self._check_writable()
+        return self._native.append_arrow(arrow_obj)
+
     def append_rows(self, iterable_of_rows):
         """Append multiple rows in a high-performance single FFI crossing.
 
-        Supports lists/tuples of rows, Pandas DataFrames, Polars DataFrames,
-        and 2D NumPy arrays.
+        Supports Arrow streams (Polars/PyArrow/Pandas via __arrow_c_stream__),
+        lists/tuples of rows, and 2D NumPy arrays.
         """
         self._check_writable()
+        if hasattr(iterable_of_rows, "__arrow_c_stream__") and hasattr(
+            self._native, "append_arrow"
+        ):
+            try:
+                return self._native.append_arrow(iterable_of_rows)
+            except TypeError:
+                pass
         if hasattr(iterable_of_rows, "itertuples") and callable(
             getattr(iterable_of_rows, "itertuples")
         ):

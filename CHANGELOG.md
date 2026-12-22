@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.6.0] - 2026-12-22
+
+Major performance and memory release delivering up to **4.02x faster** bulk styled writes, **6.77x faster** styled saves (0.21s vs 1.42s for 250k cells), **49% lower peak RSS** on styled writes (now below openpyxl), **2.15x faster** read-only streaming (**-54% CPU**), and zero-copy Apache Arrow C Data Interface ingestion — all with only +0.1 MB wheel size growth (1.3 MB -> 1.4 MB).
+
+### Added
+- **Zero-Copy Arrow C Data Interface (`append_arrow`)**: Implemented a zero-dependency Apache Arrow `__arrow_c_stream__` reader in `rpyxl-python` (`crates/rpyxl-python/src/arrow.rs`), supporting `int8–64`, `uint8–64`, `float32/64`, `bool`, `utf8`, `large_utf8`, `date32`, `null`, validity bitmaps, and formulas. Auto-dispatched inside `Worksheet.append_rows()` and exposed on both `Worksheet` and `WriteOnlyWorksheet`.
+- **Native Rust Style Pool (`NativeStyleWriter`)**: Added `Workbook::native_style_pool` and `Workbook::merge_rich_style_rect` with a Python integer-keyed transition table (`python/rpyxl/_native_style_write.py`), storing deduplicated `RichStyle` records directly in Rust with lazy `MetadataBook` materialization on demand.
+- **Arrow Stream Unit Tests**: Added `tests/unit/test_arrow_stream.py` covering mixed Arrow types, nulls, dates, formulas, and `append_rows()` auto-dispatch.
+
+### Changed & Optimized
+- **Pure-Rust `zlib-rs` DEFLATE & Buffered Writes**: Switched `flate2` to `zlib-rs` (with `runtime_detection`) and `lto = "fat"`, wrapped `save_staged()` in a 128 KiB `BufWriter`, hoisted buffer reuse, added `memchr`-accelerated XML escaping, ASCII fast-path whitespace checks, `FxHashMap` for internal pointer/index caches, and an `A..IV` column letter lookup table.
+- **Batched Read-Only Streaming (`-54%` CPU)**: Batched `PyRowIterator` over `sync_channel` in 128-row chunks drained from a local `VecDeque`, releasing the GIL once per batch instead of once per row, and eliminated redundant ZIP security re-scans on every `iter_rows()` call.
+- **PyO3 & Reader Fast Paths**: Precomputed `Styles::xf_flags` for O(1) date/duration checks, switched `SharedStringsTable::from_reader` to `std::mem::take` + `uniqueCount` preallocation, added `fast-float2` numeric parsing, increased `BufReader` buffers to 64 KiB, cached Python `datetime`/`date`/`time` classes via `GILOnceCell`, added `PyTuple`/`PyList` fast paths to `WriteOnlyWorksheet::append`, avoided cloning `CellValue` on write-only `cell()`, chunked `append_rows()` into 1,024-row batches, and chunked file-like `save()` writes in 256 KiB slices.
+- **Single-Pass Worksheet Parser & Streaming XML Writer**: Short-circuited `WorksheetFraming::observe` inside `<sheetData>`, merged cell attribute scanning into a single loop in `parse_worksheet_into`, reused text buffers inside `StreamingRowReader`, kept `freeze_panes` on the native fast path without forcing metadata overlay, and streamed Rayon XML chunks straight into `ZipWriter` via `write_worksheet_xml_to` (eliminating full-sheet XML string concatenation).
+
+### Benchmarks vs `v0.5.1` (50k rows × 5 cols, medians across 5 isolated subprocesses)
+- **Styled Bulk Write**: 2.783s -> **0.691s** (**4.02x faster**, 18.0x faster than openpyxl), CPU -74%, RSS 236.4 -> **115.4 MB** (-51%)
+- **Styled Save Phase (250k cells)**: 1.422s -> **0.210s** (**6.77x faster**, 28.5x faster than openpyxl)
+- **Styled Write Total**: 4.954s -> **2.589s** (**1.91x faster**), CPU -48%, RSS 228.0 -> **115.5 MB** (-49%, below openpyxl's 162.9 MB)
+- **Read-Only Stream**: 0.604s -> **0.281s** (**2.15x faster**, 24.0x faster than openpyxl), CPU -54%
+- **Write-Only**: 0.353s -> **0.254s** (**1.39x faster**), CPU -29%, output 1510 -> **1489 KB**
+- **Standard Read**: 0.620s -> **0.470s** (**1.32x faster**), CPU -25%
+- **Plain Write / Batch Append / Arrow Write**: **1.26x–1.43x faster**, CPU -18% to -28%
+
+---
+
 ## [0.5.1] - 2026-11-18
 
 This release introduces comprehensive performance optimizations and native serialization enhancements for styled writes, speeding up styled saving by **7.0x** (1.31s vs 9.20s baseline), reducing output file sizes by ~4% (smaller than openpyxl), and adding fast bulk styling APIs.
