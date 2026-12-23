@@ -1,6 +1,9 @@
 # RPyXL: A High-Performance, Rust-Powered Alternative to openpyxl
 
 [![CI](https://github.com/franckoj/rpyxl/actions/workflows/ci.yml/badge.svg)](https://github.com/franckoj/rpyxl/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/rpyxl.svg)](https://pypi.org/project/rpyxl/)
+[![Downloads](https://static.pepy.tech/badge/rpyxl)](https://pepy.tech/project/rpyxl)
+[![Monthly Downloads](https://img.shields.io/pypi/dm/rpyxl.svg)](https://clickpy.clickhouse.com/dashboard/rpyxl)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 [![Python Versions](https://img.shields.io/badge/python-3.9%20%7C%203.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue)](https://pypi.org/project/rpyxl/)
 [![Rust](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org/)
